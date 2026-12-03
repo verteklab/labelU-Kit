@@ -4,6 +4,8 @@ import type { AnnotationData, ToolName } from './interface';
 import { EInternalEvent } from './enums';
 import { axis } from './singletons/axis';
 import { eventEmitter, rbush } from './singletons';
+import type { CuboidDrawingMode } from './annotations/Cuboid.annotation';
+import type { CuboidTool } from './tools/Cuboid.tool';
 import { Annotation, AnnotationMapping } from './annotations';
 import { Group, Line, Shape, ShapeText } from './shapes';
 import type { Cursor } from './shapes';
@@ -225,6 +227,38 @@ export class Annotator extends AnnotatorBase {
 
   public get toolMap() {
     return this.tools;
+  }
+
+  public getCuboidDrawingMode(): CuboidDrawingMode {
+    return this.config?.cuboid?.drawMode ?? 'perspective';
+  }
+
+  /** Switch the creation gesture without changing completed annotations. */
+  public setCuboidDrawingMode(mode: CuboidDrawingMode): boolean {
+    const config = this.config?.cuboid;
+    if (!config) {
+      return false;
+    }
+
+    config.drawMode = mode;
+    const tool = this.tools.get('cuboid') as CuboidTool | undefined;
+    tool?.setDrawingMode(mode);
+    return true;
+  }
+
+  /** Change how existing two-rectangle cuboids respond to corner drags. */
+  public setCuboidIndependentCorners(enabled: boolean): boolean {
+    const config = this.config?.cuboid;
+    if (!config) {
+      return false;
+    }
+
+    config.independentCorners = enabled;
+    const tool = this.tools.get('cuboid') as CuboidTool | undefined;
+    if (tool) {
+      tool.config.independentCorners = enabled;
+    }
+    return true;
   }
 
   public setEditable(editable: boolean) {

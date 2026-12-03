@@ -4,15 +4,16 @@ import uid from '@/utils/uid';
 
 import type { BasicToolParams } from './Tool';
 import { Tool } from './Tool';
-import type { CuboidData, CuboidStyle } from '../annotations';
+import type { CuboidData, CuboidDrawingMode, CuboidStyle } from '../annotations';
 import { Annotation, AnnotationCuboid } from '../annotations';
 import type { AxisPoint } from '../shapes';
 import { Line, Group, Rect } from '../shapes';
-import { axis, monitor } from '../singletons';
+import { axis, eventEmitter, monitor } from '../singletons';
 import { EInternalEvent } from '../enums';
 import mapValues from '../utils/mapValues';
 import { DraftCuboid } from '../drafts/Cuboid.draft';
 import { ToolWrapper } from './Tool.decorator';
+import { cuboidCorners, cuboidFacesShareCorner, cuboidRectangle } from '../cuboidGeometry';
 
 export interface CuboidToolOptions extends BasicToolParams<CuboidData, CuboidStyle> {
   /**
@@ -20,6 +21,9 @@ export interface CuboidToolOptions extends BasicToolParams<CuboidData, CuboidSty
    * @default true;
    */
   outOfImage?: boolean;
+  drawMode?: CuboidDrawingMode;
+  /** Move only the grabbed corner of a two-rectangle cuboid. Defaults to false. */
+  independentCorners?: boolean;
 }
 
 // @ts-ignore
@@ -41,6 +45,8 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
 
   private _startPoint: AxisPoint | null = null;
 
+  private _draggedRectangle: Rect | null = null;
+
   public draft: DraftCuboid | null = null;
 
   constructor(params: CuboidToolOptions) {
@@ -59,6 +65,19 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
     AnnotationCuboid.buildLabelMapping(params.labels ?? []);
 
     this.setupShapes();
+    eventEmitter.on(EInternalEvent.LeftMouseUp, this._finishRectangleDrag);
+    eventEmitter.on('clear', this.handleEscape);
+    window.addEventListener('mouseup', this._cancelOutsideDrag);
+    window.addEventListener('blur', this._cancelRectangleDrag);
+  }
+
+  public setDrawingMode(mode: CuboidDrawingMode) {
+    if (mode === (this.config.drawMode ?? 'perspective')) {
+      return;
+    }
+
+    this.config.drawMode = mode;
+    this.handleEscape();
   }
 
   /**
@@ -136,6 +155,8 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
   }
 
   protected destroySketch() {
+    this._startPoint = null;
+    this._draggedRectangle = null;
     const { sketch } = this;
 
     if (sketch) {
@@ -169,49 +190,15 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
     const data: CuboidData = {
       id: sketch.id,
       direction: 'front',
-      front: {
-        tl: {
-          x: frontRect.coordinate[0].x,
-          y: frontRect.coordinate[0].y,
-        },
-        tr: {
-          x: frontRect.coordinate[0].x + frontRect.width,
-          y: frontRect.coordinate[0].y,
-        },
-        br: {
-          x: frontRect.coordinate[0].x + frontRect.width,
-          y: frontRect.coordinate[0].y + frontRect.height,
-        },
-        bl: {
-          x: frontRect.coordinate[0].x,
-          y: frontRect.coordinate[0].y + frontRect.height,
-        },
-      },
-      back: {
-        tl: {
-          x: backRect.coordinate[0].x,
-          y: backRect.coordinate[0].y,
-        },
-        tr: {
-          x: backRect.coordinate[0].x + backRect.width,
-          y: backRect.coordinate[0].y,
-        },
-        br: {
-          x: backRect.coordinate[0].x + backRect.width,
-          y: backRect.coordinate[0].y + backRect.height,
-        },
-        bl: {
-          x: backRect.coordinate[0].x,
-          y: backRect.coordinate[0].y + backRect.height,
-        },
-      },
+      front: this._rectangleFace(frontRect),
+      back: this._rectangleFace(backRect),
+      ...(this.config.drawMode === 'two-rectangles' ? { drawMode: 'two-rectangles' } : {}),
       label: activeLabel,
       order: monitor!.getNextOrder(),
     };
 
     this._createDraft(data);
-    sketch.destroy();
-    this.sketch = null;
+    this.destroySketch();
     monitor!.setSelectedAnnotationId(sketch.id);
     axis!.rerender();
 
@@ -231,8 +218,7 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
    * Esc键取消绘制
    */
   protected handleEscape = () => {
-    this.sketch?.destroy();
-    this.sketch = null;
+    this.destroySketch();
     axis?.rerender();
   };
 
@@ -241,8 +227,7 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
 
     // 如果正在创建，则取消创建
     if (sketch) {
-      sketch.destroy();
-      this.sketch = null;
+      this.destroySketch();
       axis?.rerender();
     } else if (draft) {
       // 如果选中了草稿，则删除草稿
@@ -254,136 +239,171 @@ export class CuboidTool extends Tool<CuboidData, CuboidStyle, CuboidToolOptions>
     }
   };
 
-  protected handleMouseDown = (e: MouseEvent) => {
-    // ====================== 绘制 ======================
-    const { activeLabel, style, draft, config, sketch } = this;
-
-    const isUnderDraft = draft && draft.isRectAndControllersUnderCursor({ x: e.offsetX, y: e.offsetY });
-
-    if (isUnderDraft) {
-      return;
-    }
-
-    // 先归档上一次的草稿
-    this.archiveDraft();
-
-    // 记录起始点坐标
-    this._startPoint = axis!.getOriginalCoord({
-      // 超出安全区域的点直接落在安全区域边缘
-      x: config.outOfImage ? e.offsetX : axis!.getSafeX(e.offsetX),
-      y: config.outOfImage ? e.offsetY : axis!.getSafeY(e.offsetY),
+  private _getDrawingPoint(e: MouseEvent) {
+    return axis!.getOriginalCoord({
+      x: this.config.outOfImage ? e.offsetX : axis!.getSafeX(e.offsetX),
+      y: this.config.outOfImage ? e.offsetY : axis!.getSafeY(e.offsetY),
     });
+  }
 
-    if (!sketch) {
-      this.sketch = new Group(uid(), monitor!.getNextOrder());
+  private _rectangleFace(rect: Rect) {
+    const { x, y } = rect.plainCoordinate[0];
+    return cuboidRectangle(x, y, x + rect.width, y + rect.height);
+  }
 
-      this.sketch.add(
-        new Rect({
-          id: uid(),
-          style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
-            strokeWidth: Annotation.strokeWidth,
-          },
-          coordinate: cloneDeep(this._startPoint),
-          width: 1,
-          height: 1,
-        }),
-      );
-    } else if (sketch.shapes.length === 1) {
-      const frontRect = sketch.shapes[0] as Rect;
+  private _addBackPreview(sketch: Group) {
+    const frontRect = sketch.shapes[0] as Rect;
+    const front = this._rectangleFace(frontRect);
 
+    for (const corner of cuboidCorners) {
       sketch.add(
         new Line({
           id: uid(),
+          coordinate: [cloneDeep(front[corner]), cloneDeep(front[corner])],
           style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
+            ...this.style,
+            stroke: AnnotationCuboid.labelStatic.getLabelColor(this.activeLabel),
             strokeWidth: Annotation.strokeWidth,
           },
-          coordinate: [
-            {
-              x: frontRect.coordinate[0].x,
-              y: frontRect.coordinate[0].y,
-            },
-            {
-              x: frontRect.coordinate[0].x,
-              y: frontRect.coordinate[0].y,
-            },
-          ],
-        }),
-        new Line({
-          id: uid(),
-          style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
-            strokeWidth: Annotation.strokeWidth,
-          },
-          coordinate: [
-            {
-              x: frontRect.coordinate[0].x + frontRect.width,
-              y: frontRect.coordinate[0].y,
-            },
-            {
-              x: frontRect.coordinate[0].x + frontRect.width,
-              y: frontRect.coordinate[0].y,
-            },
-          ],
-        }),
-        new Line({
-          id: uid(),
-          style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
-            strokeWidth: Annotation.strokeWidth,
-          },
-          coordinate: [
-            {
-              x: frontRect.coordinate[0].x + frontRect.width,
-              y: frontRect.coordinate[0].y + frontRect.height,
-            },
-            {
-              x: frontRect.coordinate[0].x + frontRect.width,
-              y: frontRect.coordinate[0].y + frontRect.height,
-            },
-          ],
-        }),
-        new Line({
-          id: uid(),
-          style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
-            strokeWidth: Annotation.strokeWidth,
-          },
-          coordinate: [
-            {
-              x: frontRect.coordinate[0].x,
-              y: frontRect.coordinate[0].y + frontRect.height,
-            },
-            {
-              x: frontRect.coordinate[0].x,
-              y: frontRect.coordinate[0].y + frontRect.height,
-            },
-          ],
-        }),
-        new Rect({
-          id: uid(),
-          style: {
-            ...style,
-            stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
-            strokeWidth: Annotation.strokeWidth,
-          },
-          coordinate: cloneDeep(frontRect.plainCoordinate)[0],
-          width: frontRect.width,
-          height: frontRect.height,
         }),
       );
+    }
+
+    const backRect = new Rect({
+      id: uid(),
+      coordinate: cloneDeep(front.tl),
+      width: frontRect.width,
+      height: frontRect.height,
+      style: {
+        ...this.style,
+        stroke: AnnotationCuboid.labelStatic.getLabelColor(this.activeLabel),
+        strokeWidth: Annotation.strokeWidth,
+      },
+    });
+    sketch.add(backRect);
+    return backRect;
+  }
+
+  protected handleMouseDown = (e: MouseEvent) => {
+    const { activeLabel, style, draft, sketch } = this;
+    if (draft?.isRectAndControllersUnderCursor({ x: e.offsetX, y: e.offsetY })) {
+      return;
+    }
+
+    this.archiveDraft();
+    const start = this._getDrawingPoint(e);
+    this._startPoint = start;
+    let rect: Rect;
+    if (!sketch) {
+      this.sketch = new Group(uid(), monitor!.getNextOrder());
+      rect = new Rect({
+        id: uid(),
+        style: {
+          ...style,
+          stroke: AnnotationCuboid.labelStatic.getLabelColor(activeLabel),
+          strokeWidth: Annotation.strokeWidth,
+        },
+        coordinate: cloneDeep(start),
+        width: 1,
+        height: 1,
+      });
+      this.sketch.add(rect);
+    } else if (sketch.shapes.length === 1) {
+      rect = this._addBackPreview(sketch);
     } else {
+      this._archiveSketch(e);
+      return;
+    }
+
+    if (this.config.drawMode === 'two-rectangles') {
+      this._draggedRectangle = rect;
+      this._updateRectangleDrag(start);
+    }
+  };
+
+  private _updateRectangleDrag(point: AxisPoint) {
+    const { sketch, _draggedRectangle: rect, _startPoint: start } = this;
+    if (!sketch || !rect || !start) {
+      return;
+    }
+
+    rect.coordinate = [{ x: Math.min(start.x, point.x), y: Math.min(start.y, point.y) }];
+    rect.width = Math.abs(start.x - point.x);
+    rect.height = Math.abs(start.y - point.y);
+    if (sketch.shapes.length > 1) {
+      const back = this._rectangleFace(rect);
+      cuboidCorners.forEach((corner, index) => {
+        (sketch.shapes[index + 1] as Line).coordinate[1] = back[corner];
+      });
+    }
+
+    sketch.update();
+  }
+
+  private _cancelRectangleDrag = () => {
+    if (!this.sketch || !this._draggedRectangle) {
+      return;
+    }
+
+    if (this.sketch.shapes.length === 1) {
+      this.destroySketch();
+    } else {
+      this.sketch.remove(...this.sketch.shapes.slice(1));
+      this._draggedRectangle = null;
+      this._startPoint = null;
+    }
+
+    axis?.rerender();
+  };
+
+  private _cancelOutsideDrag = (e: MouseEvent) => {
+    if (e.button === 0 && e.target !== axis?.renderer?.canvas) {
+      this._cancelRectangleDrag();
+    }
+  };
+
+  private _finishRectangleDrag = (e: MouseEvent) => {
+    const { sketch, _draggedRectangle: rect } = this;
+    if (!sketch || !rect) {
+      return;
+    }
+
+    this._updateRectangleDrag(this._getDrawingPoint(e));
+    const isSecond = sketch.shapes.length > 1;
+    const minSize = axis!.initialBackgroundScale;
+    if (
+      rect.width < minSize ||
+      rect.height < minSize ||
+      (isSecond && cuboidFacesShareCorner(this._rectangleFace(sketch.shapes[0] as Rect), this._rectangleFace(rect)))
+    ) {
+      this._cancelRectangleDrag();
+      Tool.error({ type: 'cuboidInvalidFace', message: '请重新画框，两个面需要有面积且角点不能重合。' });
+      return;
+    }
+
+    this._draggedRectangle = null;
+    this._startPoint = null;
+    if (isSecond) {
       this._archiveSketch(e);
     }
   };
 
+  public destroy() {
+    eventEmitter.off(EInternalEvent.LeftMouseUp, this._finishRectangleDrag);
+    eventEmitter.off('clear', this.handleEscape);
+    window.removeEventListener('mouseup', this._cancelOutsideDrag);
+    window.removeEventListener('blur', this._cancelRectangleDrag);
+    super.destroy();
+  }
+
   protected handleMouseMove = (e: MouseEvent) => {
+    if (this.config.drawMode === 'two-rectangles') {
+      if (this._draggedRectangle) {
+        this._updateRectangleDrag(this._getDrawingPoint(e));
+      }
+      return;
+    }
+
     const { sketch, _startPoint, config } = this;
 
     if (!sketch || !_startPoint) {

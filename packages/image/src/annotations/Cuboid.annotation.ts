@@ -25,7 +25,11 @@ export type CuboidDirection = 'front' | 'back' | 'left' | 'right' | 'top' | 'bot
 
 export type CuboidStyle = RectStyle;
 
+export type CuboidDrawingMode = 'perspective' | 'two-rectangles';
+
 export interface CuboidData extends BasicImageAnnotation {
+  /** Preserve independent face editing after a two-rectangle annotation is reloaded. */
+  drawMode?: 'two-rectangles';
   /**
    * 立体框的方向
    *
