@@ -1,6 +1,6 @@
 {
   "name": "@labelu/image",
-  "version": "1.6.4",
+  "version": "1.6.5-cortexa.1",
   "description": "Image annotation tool for labelU",
   "author": {
     "name": "Timeout",

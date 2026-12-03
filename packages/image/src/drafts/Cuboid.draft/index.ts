@@ -15,6 +15,7 @@ import type { CuboidToolOptions } from '../../tools';
 import { axis, eventEmitter } from '../../singletons';
 import { DomPortal } from '../../core/DomPortal';
 import domString from './domString';
+import { cuboidCorners, cuboidFacesShareCorner, validCuboidFace } from '../../cuboidGeometry';
 
 type ControllerPosition =
   | 'front-tl'
@@ -41,6 +42,13 @@ type ZPosition = 'front' | 'back';
 type LinePosition = keyof CuboidVertex;
 
 type SimpleEdgePosition = 'top' | 'right' | 'bottom' | 'left';
+
+const faceEdges = {
+  top: ['tl', 'tr'],
+  right: ['tr', 'br'],
+  bottom: ['br', 'bl'],
+  left: ['bl', 'tl'],
+} as const;
 
 /**
  * 立体框草稿
@@ -149,7 +157,7 @@ export class DraftCuboid extends Draft<CuboidData, PolygonStyle | PointStyle> {
 
     for (let i = 0; i < edgeCoordinates.length; i++) {
       // 后面只有左边和右边可以控制
-      if (['back-top', 'back-bottom'].includes(edgeCoordinates[i].name)) {
+      if (data.drawMode !== 'two-rectangles' && ['back-top', 'back-bottom'].includes(edgeCoordinates[i].name)) {
         const line = new Line({
           id: uid(),
           coordinate: cloneDeep(edgeCoordinates[i].coordinate) as LineCoordinate,
@@ -383,6 +391,9 @@ export class DraftCuboid extends Draft<CuboidData, PolygonStyle | PointStyle> {
 
   private _correctData() {
     const { data } = this;
+    if (data.drawMode === 'two-rectangles') {
+      return;
+    }
 
     const { front, back } = data;
 
@@ -435,6 +446,20 @@ export class DraftCuboid extends Draft<CuboidData, PolygonStyle | PointStyle> {
    * @description 控制点移动规则
    */
   private _onControllerPointMove = (controllerPoint: ControllerPoint, _e: MouseEvent) => {
+    if (this.data.drawMode === 'two-rectangles') {
+      const [face, corner] = controllerPoint.name!.split('-') as [ZPosition, LinePosition];
+      const point = controllerPoint.plainCoordinate[0];
+      if (this.config.independentCorners) {
+        this._setIndependentFace(face, { ...this.data[face], [corner]: { ...point } });
+        return;
+      }
+      const current = this.data[face][corner];
+      const verticalEdge = corner === 'tl' || corner === 'bl' ? 'left' : 'right';
+      const horizontalEdge = corner === 'tl' || corner === 'tr' ? 'top' : 'bottom';
+      this._resizeIndependentFace(face, { [verticalEdge]: point.x - current.x, [horizontalEdge]: point.y - current.y });
+      return;
+    }
+
     const {
       config,
       _controllerPositionMapping,
@@ -1150,6 +1175,16 @@ export class DraftCuboid extends Draft<CuboidData, PolygonStyle | PointStyle> {
    * 控制边的移动
    */
   private _onEdgeMove = (_e: MouseEvent, edge: ControllerEdge) => {
+    if (this.data.drawMode === 'two-rectangles') {
+      const [face, side] = edge.name!.split('-') as [ZPosition, SimpleEdgePosition];
+      const initial = edge.previousDynamicCoordinate![0];
+      const { distance } = axis!;
+      const point = axis!.getOriginalCoord({ x: initial.x + distance.x, y: initial.y + distance.y });
+      const dimension = side === 'left' || side === 'right' ? 'x' : 'y';
+      this._resizeIndependentFace(face, { [side]: point[dimension] - this.data[face][faceEdges[side][0]][dimension] });
+      return;
+    }
+
     const {
       _controllerPositionMapping,
       _edgePositionMapping,
@@ -1485,6 +1520,53 @@ export class DraftCuboid extends Draft<CuboidData, PolygonStyle | PointStyle> {
 
     this.group.update();
   };
+
+  private _resizeIndependentFace(face: ZPosition, offsets: Partial<Record<SimpleEdgePosition, number>>) {
+    const next = cloneDeep(this.data[face]);
+    const { tl, tr, br, bl } = next;
+    const { minX, minY, maxX, maxY } = axis!.safeZone;
+    const min = axis!.getOriginalCoord({ x: minX, y: minY });
+    const max = axis!.getOriginalCoord({ x: maxX, y: maxY });
+
+    // Translate the relevant side instead of rebuilding a rectangle from the dragged point.
+    for (const side of Object.keys(offsets) as SimpleEdgePosition[]) {
+      const dimension = side === 'left' || side === 'right' ? 'x' : 'y';
+      const gap = dimension === 'x' ? Math.min(tr.x - tl.x, br.x - bl.x) : Math.min(bl.y - tl.y, br.y - tr.y);
+      const limit = Math.max(0, gap - axis!.initialBackgroundScale);
+      const requested = offsets[side]!;
+      let offset = side === 'left' || side === 'top' ? Math.min(requested, limit) : Math.max(requested, -limit);
+      const [first, second] = faceEdges[side].map((corner) => next[corner][dimension]);
+      if (!this.config.outOfImage) {
+        offset = Math.min(
+          Math.max(offset, min[dimension] - Math.min(first, second)),
+          max[dimension] - Math.max(first, second),
+        );
+      }
+      for (const corner of faceEdges[side]) {
+        next[corner][dimension] += offset;
+      }
+    }
+
+    this._setIndependentFace(face, next);
+  }
+
+  private _setIndependentFace(face: ZPosition, next: CuboidVertex) {
+    const other = this.data[face === 'front' ? 'back' : 'front'];
+    const facePoints = validCuboidFace(next) && !cuboidFacesShareCorner(next, other) ? next : this.data[face];
+    this.data[face] = facePoints;
+
+    for (const corner of cuboidCorners) {
+      this._controllerPositionMapping.get(`${face}-${corner}`)!.coordinate = [cloneDeep(facePoints[corner])];
+      this._connectedLineMapping.get(corner)!.coordinate = cloneDeep([this.data.front[corner], this.data.back[corner]]);
+    }
+
+    for (const side of Object.keys(faceEdges) as SimpleEdgePosition[]) {
+      const [start, end] = faceEdges[side];
+      this._edgePositionMapping.get(`${face}-${side}`)!.coordinate = cloneDeep([facePoints[start], facePoints[end]]);
+    }
+    this._realFrontPolygon!.coordinate = cloneDeep(AnnotationCuboid.generateFrontCoordinate(this.data));
+    this.group.update();
+  }
 
   private _onEdgeUp = () => {
     this._prevControllerDynamicCoordinates.clear();
