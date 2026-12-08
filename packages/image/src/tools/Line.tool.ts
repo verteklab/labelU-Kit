@@ -60,25 +60,19 @@ export interface LineToolOptions extends BasicToolParams<LineData, LineStyle> {
 @ToolWrapper
 export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
   static convertToCanvasCoordinates(data: LineData[]) {
-    let _data = data.map((item) => ({
+    return data.map((item) => ({
       ...item,
       points: item.points.map((point) => ({
         ...point,
         ...axis!.convertSourceCoordinate(point),
       })),
-    }));
-
-    if (data?.[0]?.type === 'spline') {
-      _data = _data.map((item) => ({
-        ...item,
+      ...(item.type === 'spline' && {
         controlPoints: item.controlPoints!.map((point) => ({
           ...point,
           ...axis!.convertSourceCoordinate(point),
         })),
-      }));
-    }
-
-    return _data;
+      }),
+    }));
   }
 
   static create({ data, ...config }: LineToolOptions) {
@@ -88,6 +82,12 @@ export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
   private _holdingSlopes: Point[] | null = null;
 
   private _holdingSlopeEdge: Line | null = null;
+
+  private _polylineContinuation: {
+    label: string;
+    finish: (points: PointItem[], canvasPoints: PointItem[]) => void;
+    cancel: () => void;
+  } | null = null;
 
   public sketch: Group | null = null;
 
@@ -224,10 +224,47 @@ export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
 
   protected destroySketch() {
     const { sketch } = this;
+    const continuation = this._polylineContinuation;
+    this._polylineContinuation = null;
 
     if (sketch) {
       sketch.destroy();
       this.sketch = null;
+    }
+
+    continuation?.cancel();
+  }
+
+  /** Starts a polyline sketch at an existing endpoint in image coordinates. */
+  public startPolylineContinuation(
+    point: AxisPoint,
+    label: string,
+    finish: (points: PointItem[], canvasPoints: PointItem[]) => void,
+    cancel: () => void,
+  ): boolean {
+    if (this.sketch || this.config.lineType !== 'line' || !this.activeLabel || !this.requestEdit('update')) {
+      return false;
+    }
+
+    this.archiveDraft();
+    const anchor = axis!.convertSourceCoordinate(point);
+    this.sketch = new Group(uid(), monitor!.getNextOrder());
+    this.sketch.add(
+      new Line({
+        id: uid(),
+        style: { ...this.style, stroke: AnnotationLine.labelStatic.getLabelColor(label) },
+        coordinate: [{ ...anchor }, { ...anchor }],
+      }),
+    );
+    this._polylineContinuation = { label, finish, cancel };
+    axis!.rerender();
+    return true;
+  }
+
+  public cancelPolylineContinuation() {
+    if (this._polylineContinuation) {
+      this.destroySketch();
+      axis!.rerender();
     }
   }
 
@@ -331,7 +368,10 @@ export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
       this.sketch?.add(
         new Line({
           id: uid(),
-          style: { ...style, stroke: AnnotationLine.labelStatic.getLabelColor(activeLabel) },
+          style: {
+            ...style,
+            stroke: AnnotationLine.labelStatic.getLabelColor(this._polylineContinuation?.label ?? activeLabel),
+          },
           coordinate: [
             {
               ...(lastLine ? lastLine.coordinate[1] : startPoint),
@@ -526,7 +566,7 @@ export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
 
     sketch.updateStyle({
       ...style,
-      stroke: AnnotationLine.labelStatic.getLabelColor(label),
+      stroke: AnnotationLine.labelStatic.getLabelColor(this._polylineContinuation?.label ?? label),
     });
   }
 
@@ -591,6 +631,26 @@ export class LineTool extends Tool<LineData, LineStyle, LineToolOptions> {
           });
         }
       }
+
+      const continuation = this._polylineContinuation;
+      if (continuation) {
+        const extraPoints = points.slice(1);
+        if (extraPoints.length === 0) {
+          this.destroySketch();
+          axis!.rerender();
+          return;
+        }
+
+        this._polylineContinuation = null;
+        this.destroySketch();
+        axis!.rerender();
+        continuation.finish(
+          extraPoints.map((point) => ({ ...point, ...axis!.convertCanvasCoordinate(point) })),
+          extraPoints,
+        );
+        return;
+      }
+
       data = {
         id: uid(),
         type: 'line',
