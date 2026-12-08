@@ -1,6 +1,6 @@
 {
   "name": "@labelu/image",
-  "version": "1.6.5-cortexa.1",
+  "version": "1.6.5-cortexa.2",
   "description": "Image annotation tool for labelU",
   "author": {
     "name": "Timeout",
@@ -38,6 +38,7 @@
     "dev": "rollup -c rollup.config.js -w ",
     "build": "vite build && npm run build:types",
     "build:types": "tsc -d --emitDeclarationOnly",
+    "test": "node --test tests/*.test.mjs",
     "clean": "rimraf ./node_modules",
     "prepublishOnly": "npm run build"
   },
